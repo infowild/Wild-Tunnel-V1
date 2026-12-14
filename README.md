@@ -81,6 +81,19 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
+### Install Xray from a local ZIP
+
+If the Local server cannot reach GitHub Releases, download `Xray-linux-64.zip`
+from [Xray v26.3.27](https://github.com/XTLS/Xray-core/releases/tag/v26.3.27) on a
+machine with access. Copy the ZIP and `install.sh` to the server, then run:
+
+```bash
+sudo env WILD_TUNNEL_XRAY_ARCHIVE="$PWD/Xray-linux-64.zip" bash ./install.sh
+```
+
+The installer checks the ZIP against the pinned SHA-256 before extracting it.
+Package prerequisites and any other required cores still use their usual sources.
+
 ### Upgrade an existing installation without uninstalling
 
 Download/run the v2 installer above on the **Remote server first**, then on the
@@ -378,6 +391,20 @@ cd wild-tunnel
 chmod +x install.sh
 sudo ./install.sh
 ```
+
+### نصب Xray از فایل ZIP محلی
+
+اگر سرور ایران به GitHub Releases دسترسی ندارد، فایل `Xray-linux-64.zip` را روی
+دستگاهی که دسترسی دارد از [نسخهٔ رسمی Xray v26.3.27](https://github.com/XTLS/Xray-core/releases/tag/v26.3.27)
+دریافت کنید. فایل ZIP و `install.sh` را به یک پوشه روی سرور ایران منتقل کنید و از
+همان پوشه دستور زیر را اجرا کنید.
+
+```bash
+sudo env WILD_TUNNEL_XRAY_ARCHIVE="$PWD/Xray-linux-64.zip" bash ./install.sh
+```
+
+نصب‌کننده قبل از استخراج، SHA-256 فایل را با مقدار ثابت نسخه تطبیق می‌دهد.
+پیش‌نیازهای سیستمی و هسته‌های دیگر، در صورت نیاز، از منابع معمول دریافت می‌شوند.
 
 ### ارتقای نصب موجود بدون Uninstall
 

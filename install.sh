@@ -103,10 +103,16 @@ verify_sha256() {
 }
 
 download_verified() {
-    local url="$1" expected="$2" output="$3"
-    wget --https-only --timeout=30 --tries=3 -qO "$output" "$url" || {
+    local url="$1" expected="$2" output="$3" status
+    printf 'Downloading %s (up to 120 seconds)...\n' "$url"
+    timeout --kill-after=5s 120s wget --https-only --timeout=20 --tries=2 \
+        --no-verbose --show-progress --progress=dot:mega -O "$output" "$url" || {
+        status=$?
         rm -f -- "$output"
-        die "Failed to download $url"
+        if [[ "$status" == 124 || "$status" == 137 ]]; then
+            die "Download timed out after 120 seconds: $url"
+        fi
+        die "Failed to download $url (exit status $status)"
     }
     verify_sha256 "$output" "$expected"
 }
@@ -258,11 +264,21 @@ validate_engine_port_spec() {
 
 install_xray() {
     echo -e "${GREEN}Installing Xray core (${XRAY_VERSION})...${NC}"
-    local archive extract_dir
+    local archive extract_dir local_archive="${WILD_TUNNEL_XRAY_ARCHIVE:-}"
+    local url="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+    if [[ -n "$local_archive" && ! -f "$local_archive" ]]; then
+        die "Xray ZIP file not found: $local_archive"
+    fi
     archive=$(mktemp) || die "Could not create a temporary download file"
+    if [[ -n "$local_archive" ]]; then
+        printf 'Verifying local Xray ZIP: %s\n' "$local_archive"
+        cp -- "$local_archive" "$archive" || { rm -f -- "$archive"; die "Could not read Xray ZIP: $local_archive"; }
+        verify_sha256 "$archive" "$XRAY_SHA256"
+    elif ! (download_verified "$url" "$XRAY_SHA256" "$archive"); then
+        die "To install from the official Xray ZIP, rerun with WILD_TUNNEL_XRAY_ARCHIVE=/path/to/Xray-linux-64.zip"
+    fi
     extract_dir=$(mktemp -d) || { rm -f -- "$archive"; die "Could not create a temporary extraction directory"; }
     mkdir -p "$CORE_DIR" "$CONF_DIR"
-    download_verified "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" "$XRAY_SHA256" "$archive"
     unzip -qo "$archive" -d "$extract_dir/" || { rm -f -- "$archive"; rm -rf -- "$extract_dir"; die "Failed to extract Xray core"; }
     [ -f "$extract_dir/xray" ] || { rm -f -- "$archive"; rm -rf -- "$extract_dir"; die "Xray binary is missing from the release archive"; }
     install -m 0755 "$extract_dir/xray" "$CORE_DIR/xray" || { rm -f -- "$archive"; rm -rf -- "$extract_dir"; die "Failed to install Xray core"; }

@@ -31,6 +31,50 @@ done
 # Load function definitions without executing the interactive entry point.
 # shellcheck disable=SC1090
 source <(sed '$d' "$INSTALLER")
+
+# Exercise Xray installation with a verified local ZIP and a stuck download.
+(
+    CORE_DIR="$TEST_DIR/core-install"
+    CONF_DIR="$TEST_DIR/core-install-conf"
+    export TMPDIR="$TEST_DIR/core-install-tmp"
+    mkdir -p "$TMPDIR"
+    WILD_TUNNEL_XRAY_ARCHIVE="$TEST_DIR/local Xray.zip"
+    python3 - "$WILD_TUNNEL_XRAY_ARCHIVE" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("xray", "#!/bin/sh\nprintf 'test xray\\n'\n")
+PY
+    timeout() {
+        [[ "$1 $2 $3" == '--kill-after=5s 120s wget' ]] || return 99
+        printf 'network attempted\n' >&2
+        return 124
+    }
+
+    pinned_sha="$XRAY_SHA256"
+    XRAY_SHA256=$(sha256sum "$WILD_TUNNEL_XRAY_ARCHIVE" | awk '{print $1}')
+    install_xray >"$TEST_DIR/xray-install.log" 2>&1
+    [[ $("$CORE_DIR/xray") == 'test xray' ]] || fail "local Xray ZIP was not installed"
+    ! grep -q 'network attempted' "$TEST_DIR/xray-install.log" || fail "local Xray install used the network"
+
+    XRAY_SHA256="$pinned_sha"
+    if (install_xray) >"$TEST_DIR/xray-install.log" 2>&1; then
+        fail "Xray install accepted a ZIP with the wrong SHA-256"
+    fi
+    grep -q 'SHA-256 verification failed' "$TEST_DIR/xray-install.log" || fail "the ZIP rejection did not report the cause"
+    [[ -f "$WILD_TUNNEL_XRAY_ARCHIVE" ]] || fail "Xray installer removed the supplied ZIP"
+
+    unset WILD_TUNNEL_XRAY_ARCHIVE
+    if (install_xray) >"$TEST_DIR/xray-install.log" 2>&1; then
+        fail "Xray installation succeeded after the download timed out"
+    fi
+    grep -q 'Download timed out after 120 seconds' "$TEST_DIR/xray-install.log" || fail "the download did not report the deadline"
+    grep -q 'WILD_TUNNEL_XRAY_ARCHIVE=' "$TEST_DIR/xray-install.log" || fail "the timeout did not explain how to use a local ZIP"
+    [[ $("$CORE_DIR/xray") == 'test xray' ]] || fail "a failed Xray install changed the previous binary"
+    ! compgen -G "$TMPDIR/*" >/dev/null || fail "Xray install left temporary files"
+)
+
 [[ $(normalize_cert_pin '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff') == '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF' ]] ||
     fail "certificate pin normalization failed"
 [[ $(generate_password) =~ ^[0-9a-f]{16}$ ]] ||
