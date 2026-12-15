@@ -153,6 +153,7 @@ remote server through the tunnel.
 - A location is one remote endpoint plus its protocol, credentials, security, and tunnel-port list. Locations may freely mix Xray protocols and Hysteria2.
 - Each Xray tunnel port becomes an independent outbound path. Hysteria2 accepts comma lists/ranges as native port hopping and each Hysteria location gets its own managed client instance.
 - The default `leastLoad` strategy uses Xray health observations and keeps a fallback path when more than one eligible path exists. A single-path installation routes directly and does not send periodic health probes. `leastPing`, `roundRobin`, and `random` are also available under `wild` → **Edit configuration** → **Manage Locations / Load Balancing**.
+- Multi-location installs can route each forwarded port to selected locations from `wild` → **Edit configuration** → **Route Forward Ports to Locations**. Ports without an explicit route continue using the shared location balancer. This supports services that exist on only one remote server without sending their traffic to the other locations.
 - TCP and UDP use separate eligible-path pools, so a TCP-only location is never selected for UDP.
 - New installations use `direct` forwarding: Xray binds the service ports itself and bypasses the userspace TUN stack. `tun-legacy` can be selected from the edit menu if direct binding is incompatible with another local service.
 - Existing single-location local installations are migrated automatically to `/etc/wild-tunnel/locations.json` the first time the new edit/apply path is used.
@@ -465,6 +466,7 @@ location اول مهاجرت کند؛ برای فعال‌کردن مسیر forw
 - هر location شامل endpoint خارج، پروتکل، اطلاعات ورود، امنیت و فهرست پورت‌های تونل خودش است؛ locationها می‌توانند ترکیبی از پروتکل‌های Xray و Hysteria2 باشند.
 - هر پورت Xray یک مسیر outbound مستقل می‌شود. Hysteria2 فهرست/بازهٔ پورت را به‌صورت port hopping بومی استفاده می‌کند و برای هر location آن یک کلاینت systemd جدا ساخته می‌شود.
 - استراتژی پیش‌فرض `leastLoad` وقتی بیش از یک مسیر واجدشرایط وجود دارد با health observation خود Xray مسیر سالم‌تر را انتخاب و fallback نگه می‌دارد. نصب تک‌مسیر مستقیم route می‌شود و health probe دوره‌ای نمی‌فرستد. گزینه‌های `leastPing`، `roundRobin` و `random` نیز از مسیر `wild` → **Edit configuration** → **Manage Locations / Load Balancing** در دسترس‌اند.
+- در نصب چندلوکیشنی می‌توان از مسیر `wild` → **Edit configuration** → **Route Forward Ports to Locations** برای هر پورت، locationهای مقصد را جداگانه انتخاب کرد. پورت‌هایی که مسیر جداگانه ندارند همچنان از balancer مشترک استفاده می‌کنند. این قابلیت برای سرویس‌هایی مناسب است که فقط روی یک سرور خارج فعال‌اند.
 - pool مسیرهای TCP و UDP جداست؛ در نتیجه location فقط-TCP هیچ‌وقت برای UDP انتخاب نمی‌شود.
 - نصب جدید به‌صورت پیش‌فرض از forwarding حالت `direct` استفاده می‌کند: خود Xray پورت‌های سرویس را bind می‌کند و پشتهٔ TUN کاربرانpace حذف می‌شود. اگر bind مستقیم با سرویس محلی دیگری ناسازگار بود، `tun-legacy` از منوی Edit قابل انتخاب است.
 - نصب‌های تک‌لوکیشن قدیمی در اولین Edit/Apply به‌صورت خودکار به `/etc/wild-tunnel/locations.json` مهاجرت می‌کنند.

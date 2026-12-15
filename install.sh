@@ -1373,6 +1373,7 @@ build_multi_inbounds() {
 create_multi_local_config() {
     local tmp build locations_build old_locations="" previous_list out_file in_file tcp_file udp_file hy_list_file count i p tag settings stream
     local socks_port inbounds outbounds tcp_selectors udp_selectors tcp_fallback udp_fallback tcp_count udp_count strategy
+    local port_rules_file port_balancers_file port_routes port_selectors route_tag route_type node_id node_index node_tags
     ensure_locations_from_legacy
     strategy=$(jq -r '.strategy // "leastLoad"' "$LOCATIONS_FILE")
     [[ "$strategy" == "random" || "$strategy" == "roundRobin" || "$strategy" == "leastPing" || "$strategy" == "leastLoad" ]] \
@@ -1382,8 +1383,10 @@ create_multi_local_config() {
     out_file="$build/outbounds.jsonl"; in_file="$build/inbounds.jsonl"
     tcp_file="$build/tcp.tags"; udp_file="$build/udp.tags"
     hy_list_file="$build/hysteria.list"; previous_list="$build/hysteria.previous"
+    port_rules_file="$build/port-rules.jsonl"; port_balancers_file="$build/port-balancers.jsonl"
     locations_build="$build/locations"
     : > "$out_file"; : > "$tcp_file"; : > "$udp_file"; : > "$hy_list_file"
+    : > "$port_rules_file"; : > "$port_balancers_file"
     mkdir -m 0700 "$locations_build"
 
     count=$(location_count)
@@ -1432,19 +1435,58 @@ create_multi_local_config() {
     udp_count=$(jq 'length' <<< "$udp_selectors")
     [ -n "$tcp_fallback" ] || { rm -rf -- "$build"; die "No TCP-capable location configured"; }
 
+    # Explicit per-port routes override the shared balancer. Older location
+    # files without portRoutes retain the existing all-locations behavior.
+    IFS=',' read -ra PORT_ARRAY <<< "$FORWARD_PORTS"
+    for p in "${PORT_ARRAY[@]}"; do
+        p=$(printf '%s' "$p" | tr -d '[:space:]')
+        [ -n "$p" ] || continue
+        jq -e --arg port "$p" '(.portRoutes // {}) | has($port)' "$LOCATIONS_FILE" >/dev/null || continue
+        port_routes=$(jq -c --arg port "$p" '.portRoutes[$port]' "$LOCATIONS_FILE")
+        port_selectors='[]'
+        while IFS= read -r node_id; do
+            node_index=$(jq -r --arg id "$node_id" '.nodes | map(.id) | index($id)' "$LOCATIONS_FILE")
+            [[ "$node_index" =~ ^[0-9]+$ ]] || { rm -rf -- "$build"; die "Unknown location in route for port $p"; }
+            node_tags=$(jq -cs --arg prefix "wild-node-${node_index}-" '[.[] | select(.tag | startswith($prefix)) | .tag]' "$out_file")
+            [ "$(jq 'length' <<< "$node_tags")" -gt 0 ] || { rm -rf -- "$build"; die "Location has no TCP outbound for port $p"; }
+            port_selectors=$(jq -cn --argjson current "$port_selectors" --argjson add "$node_tags" '$current + $add')
+        done < <(jq -r '.[]' <<< "$port_routes")
+        [ "$(jq 'length' <<< "$port_selectors")" -gt 0 ] || { rm -rf -- "$build"; die "No locations selected for port $p"; }
+
+        if [[ "$FORWARD_MODE" == "direct" ]]; then
+            route_type='{"inboundTag":["forward-in-'"$p"'"]}'
+        else
+            route_type='{"port":"'"$p"'","network":"tcp"}'
+        fi
+        if [ "$(jq 'length' <<< "$port_selectors")" -eq 1 ]; then
+            route_tag=$(jq -r '.[0]' <<< "$port_selectors")
+            jq -cn --argjson match "$route_type" --arg outbound "$route_tag" \
+                '$match + {outboundTag:$outbound}' >> "$port_rules_file"
+        else
+            route_tag="wild-port-${p}"
+            jq -cn --arg tag "$route_tag" --argjson selectors "$port_selectors" --arg strategy "$strategy" \
+                '{tag:$tag,selector:$selectors,fallbackTag:$selectors[0],strategy:{type:$strategy}}' \
+                >> "$port_balancers_file"
+            jq -cn --argjson match "$route_type" --arg balancer "$route_tag" \
+                '$match + {balancerTag:$balancer}' >> "$port_rules_file"
+        fi
+    done
+
     tmp=$(mktemp "$CONF_DIR/.config.XXXXXX.json") || { rm -rf -- "$build"; die "Could not create Xray config"; }
     jq -n \
       --argjson inbounds "$inbounds" --argjson outbounds "$outbounds" --argjson tcpSelectors "$tcp_selectors" \
       --argjson udpSelectors "$udp_selectors" --arg tcpFallback "$tcp_fallback" \
       --arg udpFallback "$udp_fallback" --arg strategy "$strategy" \
-      --argjson tcpCount "$tcp_count" --argjson udpCount "$udp_count" '
+      --argjson tcpCount "$tcp_count" --argjson udpCount "$udp_count" \
+      --argjson portRules "$(jq -s '.' "$port_rules_file")" \
+      --argjson portBalancers "$(jq -s '.' "$port_balancers_file")" '
       ({
         log: {loglevel:"warning"},
         inbounds:$inbounds,
         outbounds:$outbounds,
         routing:{
           domainStrategy:"AsIs",
-          rules: ([(if $tcpCount > 1 then
+          rules: ($portRules + [(if $tcpCount > 1 then
                       {type:"field", network:"tcp", balancerTag:"wild-tcp"}
                     else
                       {type:"field", network:"tcp", outboundTag:$tcpFallback}
@@ -1456,7 +1498,7 @@ create_multi_local_config() {
                         {type:"field", network:"udp", outboundTag:$udpFallback}
                       end)]
                    else [] end)),
-          balancers: ((if $tcpCount > 1 then [{
+          balancers: ($portBalancers + (if $tcpCount > 1 then [{
             tag:"wild-tcp", selector:$tcpSelectors, fallbackTag:$tcpFallback,
             strategy:{type:$strategy}
           }] else [] end) + (if $udpCount > 1 then [{
@@ -2231,6 +2273,48 @@ choose_balancer_strategy() {
     BALANCER_STRATEGY="$strategy"
 }
 
+edit_port_routes() {
+    local routes_tmp routes_json port selection item node_index node_id selected_json count i current
+    local -a route_ports=() selected_nodes=()
+    ensure_locations_from_legacy
+    IFS=',' read -ra route_ports <<< "$FORWARD_PORTS"
+    routes_json='{}'
+    for port in "${route_ports[@]}"; do
+        port=$(printf '%s' "$port" | tr -d '[:space:]')
+        [ -n "$port" ] || continue
+        echo
+        echo "Locations for forwarded port $port:"
+        list_locations
+        current=$(jq -r --arg port "$port" '(.portRoutes[$port] // []) | join(",")' "$LOCATIONS_FILE")
+        read -r -p "Location numbers, comma separated (a=all)${current:+ [current: $current]}: " selection
+        selection=${selection:-a}
+        selected_json='[]'
+        if [[ "$selection" == "a" || "$selection" == "A" ]]; then
+            selected_json=$(jq -c '[.nodes[].id]' "$LOCATIONS_FILE")
+        else
+            IFS=',' read -ra selected_nodes <<< "$selection"
+            for item in "${selected_nodes[@]}"; do
+                item=$(printf '%s' "$item" | tr -d '[:space:]')
+                [[ "$item" =~ ^[0-9]+$ ]] || { echo -e "${RED}Enter location numbers or a.${NC}"; return 1; }
+                node_index=$((item - 1))
+                node_id=$(jq -r --argjson i "$node_index" '.nodes[$i].id // empty' "$LOCATIONS_FILE")
+                [ -n "$node_id" ] || { echo -e "${RED}Invalid location number: $item${NC}"; return 1; }
+                selected_json=$(jq -cn --argjson nodes "$selected_json" --arg id "$node_id" '$nodes + [$id] | unique')
+            done
+            [ "$(jq 'length' <<< "$selected_json")" -gt 0 ] || { echo -e "${RED}Select at least one location.${NC}"; return 1; }
+        fi
+        routes_json=$(jq -cn --argjson routes "$routes_json" --arg port "$port" --argjson nodes "$selected_json" \
+            '$routes + {($port):$nodes}')
+    done
+    [ "${#route_ports[@]}" -gt 0 ] || { echo -e "${RED}Set Forward Ports first.${NC}"; return 1; }
+    routes_tmp=$(mktemp "$CONF_DIR/.locations.XXXXXX.json") || die "Could not update port routes"
+    jq --argjson routes "$routes_json" '.portRoutes = $routes' "$LOCATIONS_FILE" > "$routes_tmp" || {
+        rm -f -- "$routes_tmp"; die "Could not save port routes"
+    }
+    install_locations_json "$routes_tmp"
+    echo -e "${GREEN}Per-port routes saved. Apply changes to activate them.${NC}"
+}
+
 choose_forward_mode() {
     local choice
     echo "Forwarding mode [current: $FORWARD_MODE]:"
@@ -2596,6 +2680,7 @@ edit_local_multi() {
         echo "1) Manage Locations / Load Balancing"
         echo "2) Forward Ports [current: $FORWARD_PORTS]"
         echo "3) Forwarding Mode [current: $FORWARD_MODE]"
+        echo "4) Route Forward Ports to Locations"
         echo -e "${GREEN}a) Apply changes (regenerate config + restart)${NC}"
         echo "0) Back to main menu"
         read -p "Select: " e
@@ -2603,6 +2688,7 @@ edit_local_multi() {
             1) manage_locations ;;
             2) edit_forward_ports && dirty=1 ;;
             3) choose_forward_mode && dirty=1 ;;
+            4) edit_port_routes && dirty=1 ;;
             a|A) apply_local; dirty=0 ;;
             0) confirm_discard "$dirty" && return ;;
             *) echo -e "${RED}Invalid option.${NC}" ;;
