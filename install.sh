@@ -500,7 +500,6 @@ EOF
     fi
     echo -e "${GREEN}Wild Tunnel started successfully!${NC}"
     systemctl status "$SERVICE" --no-pager | head -n 10
-    install_shortcut
 }
 
 remove_cron() {
@@ -564,7 +563,7 @@ install_shortcut() {
         done
         declare -f
         echo
-        echo 'main_menu'
+        echo 'main_menu "$@"'
     } > "$manager_tmp"
     install -m 0700 "$manager_tmp" "$manager" || {
         rm -f -- "$manager_tmp"
@@ -1336,6 +1335,56 @@ location_supports_udp() {
     return 0
 }
 
+normalize_forward_ports() {
+    local port
+    local -a ports=() normalized=()
+    local -A seen=()
+    IFS=',' read -ra ports <<< "$(printf '%s' "$1" | tr -d '[:space:]')"
+    for port in "${ports[@]}"; do
+        [[ -n "$port" ]] || continue
+        [[ "$port" =~ ^0*([0-9]{1,5})$ ]] || return 1
+        port=$((10#${BASH_REMATCH[1]}))
+        (( port >= 1 && port <= 65535 )) || return 1
+        [[ -z "${seen[$port]:-}" ]] || continue
+        seen[$port]=1
+        normalized+=("$port")
+    done
+    (( ${#normalized[@]} > 0 )) || return 1
+    (IFS=,; printf '%s\n' "${normalized[*]}")
+}
+
+build_port_routing() {
+    jq -cn --slurpfile locations "$LOCATIONS_FILE" \
+      --arg forwardPorts "$FORWARD_PORTS" --arg sentinel "$SENTINEL_IP" \
+      --argjson tcp "$1" --argjson udp "$2" --arg strategy "$3" '
+      $locations[0] as $db
+      | (($db.portRoutes // {}) | with_entries(.key |= (tonumber | tostring))) as $routes
+      | ($db.nodes | to_entries | map({key:.value.id, value:("wild-node-\(.key)-")}) | from_entries) as $prefixes
+      | [
+          ($forwardPorts | split(",")[]) as $port
+          | select($routes | has($port))
+          | $routes[$port] as $ids
+          | if ($ids | type != "array" or length == 0) then error("No locations selected for port " + $port) else . end
+          | ($ids | map(. as $id | $prefixes[$id] // error("Unknown location in route for port " + $port))) as $selected
+          | {network:"tcp", tags:$tcp}, (if $udp == [] then empty else {network:"udp", tags:$udp} end)
+          | .network as $network
+          | [.tags[] | . as $tag | select(any($selected[]; . as $prefix | $tag | startswith($prefix)))] as $eligible
+          | {type:"field", ip:[$sentinel], port:$port, network:$network} as $match
+          | if ($eligible | length) == 0 then
+              {rule:($match + {outboundTag:"wild-port-reject"})}
+            elif ($eligible | length) == 1 then
+              {rule:($match + {outboundTag:$eligible[0]})}
+            else
+              "wild-port-\($port)-\($network)" as $tag
+              | {rule:($match + {balancerTag:$tag}),
+                 balancer:{tag:$tag, selector:$eligible, fallbackTag:$eligible[0], strategy:{type:$strategy}}}
+            end
+        ] as $scoped
+      | {rules:[$scoped[].rule],
+         balancers:[$scoped[] | .balancer // empty],
+         reject:any($scoped[]; .rule.outboundTag == "wild-port-reject")}'
+}
+
 build_multi_inbounds() {
     local output="$1" port network="tcp" tag
     local -a forward_ports=()
@@ -1373,7 +1422,8 @@ build_multi_inbounds() {
 create_multi_local_config() {
     local tmp build locations_build old_locations="" previous_list out_file in_file tcp_file udp_file hy_list_file count i p tag settings stream
     local socks_port inbounds outbounds tcp_selectors udp_selectors tcp_fallback udp_fallback tcp_count udp_count strategy
-    local port_rules_file port_balancers_file port_routes port_selectors route_tag route_type node_id node_index node_tags
+    local port_routing
+    FORWARD_PORTS=$(normalize_forward_ports "$FORWARD_PORTS") || die "Invalid Forward Ports"
     ensure_locations_from_legacy
     strategy=$(jq -r '.strategy // "leastLoad"' "$LOCATIONS_FILE")
     [[ "$strategy" == "random" || "$strategy" == "roundRobin" || "$strategy" == "leastPing" || "$strategy" == "leastLoad" ]] \
@@ -1383,10 +1433,8 @@ create_multi_local_config() {
     out_file="$build/outbounds.jsonl"; in_file="$build/inbounds.jsonl"
     tcp_file="$build/tcp.tags"; udp_file="$build/udp.tags"
     hy_list_file="$build/hysteria.list"; previous_list="$build/hysteria.previous"
-    port_rules_file="$build/port-rules.jsonl"; port_balancers_file="$build/port-balancers.jsonl"
     locations_build="$build/locations"
     : > "$out_file"; : > "$tcp_file"; : > "$udp_file"; : > "$hy_list_file"
-    : > "$port_rules_file"; : > "$port_balancers_file"
     mkdir -m 0700 "$locations_build"
 
     count=$(location_count)
@@ -1435,42 +1483,9 @@ create_multi_local_config() {
     udp_count=$(jq 'length' <<< "$udp_selectors")
     [ -n "$tcp_fallback" ] || { rm -rf -- "$build"; die "No TCP-capable location configured"; }
 
-    # Explicit per-port routes override the shared balancer. Older location
-    # files without portRoutes retain the existing all-locations behavior.
-    IFS=',' read -ra PORT_ARRAY <<< "$FORWARD_PORTS"
-    for p in "${PORT_ARRAY[@]}"; do
-        p=$(printf '%s' "$p" | tr -d '[:space:]')
-        [ -n "$p" ] || continue
-        jq -e --arg port "$p" '(.portRoutes // {}) | has($port)' "$LOCATIONS_FILE" >/dev/null || continue
-        port_routes=$(jq -c --arg port "$p" '.portRoutes[$port]' "$LOCATIONS_FILE")
-        port_selectors='[]'
-        while IFS= read -r node_id; do
-            node_index=$(jq -r --arg id "$node_id" '.nodes | map(.id) | index($id)' "$LOCATIONS_FILE")
-            [[ "$node_index" =~ ^[0-9]+$ ]] || { rm -rf -- "$build"; die "Unknown location in route for port $p"; }
-            node_tags=$(jq -cs --arg prefix "wild-node-${node_index}-" '[.[] | select(.tag | startswith($prefix)) | .tag]' "$out_file")
-            [ "$(jq 'length' <<< "$node_tags")" -gt 0 ] || { rm -rf -- "$build"; die "Location has no TCP outbound for port $p"; }
-            port_selectors=$(jq -cn --argjson current "$port_selectors" --argjson add "$node_tags" '$current + $add')
-        done < <(jq -r '.[]' <<< "$port_routes")
-        [ "$(jq 'length' <<< "$port_selectors")" -gt 0 ] || { rm -rf -- "$build"; die "No locations selected for port $p"; }
-
-        if [[ "$FORWARD_MODE" == "direct" ]]; then
-            route_type='{"inboundTag":["forward-in-'"$p"'"]}'
-        else
-            route_type='{"port":"'"$p"'","network":"tcp"}'
-        fi
-        if [ "$(jq 'length' <<< "$port_selectors")" -eq 1 ]; then
-            route_tag=$(jq -r '.[0]' <<< "$port_selectors")
-            jq -cn --argjson match "$route_type" --arg outbound "$route_tag" \
-                '$match + {outboundTag:$outbound}' >> "$port_rules_file"
-        else
-            route_tag="wild-port-${p}"
-            jq -cn --arg tag "$route_tag" --argjson selectors "$port_selectors" --arg strategy "$strategy" \
-                '{tag:$tag,selector:$selectors,fallbackTag:$selectors[0],strategy:{type:$strategy}}' \
-                >> "$port_balancers_file"
-            jq -cn --argjson match "$route_type" --arg balancer "$route_tag" \
-                '$match + {balancerTag:$balancer}' >> "$port_rules_file"
-        fi
-    done
+    port_routing=$(build_port_routing "$tcp_selectors" "$udp_selectors" "$strategy") || {
+        rm -rf -- "$build"; die "Could not build Forward Port routes"
+    }
 
     tmp=$(mktemp "$CONF_DIR/.config.XXXXXX.json") || { rm -rf -- "$build"; die "Could not create Xray config"; }
     jq -n \
@@ -1478,15 +1493,14 @@ create_multi_local_config() {
       --argjson udpSelectors "$udp_selectors" --arg tcpFallback "$tcp_fallback" \
       --arg udpFallback "$udp_fallback" --arg strategy "$strategy" \
       --argjson tcpCount "$tcp_count" --argjson udpCount "$udp_count" \
-      --argjson portRules "$(jq -s '.' "$port_rules_file")" \
-      --argjson portBalancers "$(jq -s '.' "$port_balancers_file")" '
+      --argjson portRouting "$port_routing" '
       ({
         log: {loglevel:"warning"},
         inbounds:$inbounds,
-        outbounds:$outbounds,
+        outbounds:($outbounds + if $portRouting.reject then [{tag:"wild-port-reject",protocol:"blackhole"}] else [] end),
         routing:{
           domainStrategy:"AsIs",
-          rules: ($portRules + [(if $tcpCount > 1 then
+          rules: ($portRouting.rules + [(if $tcpCount > 1 then
                       {type:"field", network:"tcp", balancerTag:"wild-tcp"}
                     else
                       {type:"field", network:"tcp", outboundTag:$tcpFallback}
@@ -1498,7 +1512,7 @@ create_multi_local_config() {
                         {type:"field", network:"udp", outboundTag:$udpFallback}
                       end)]
                    else [] end)),
-          balancers: ($portBalancers + (if $tcpCount > 1 then [{
+          balancers: ($portRouting.balancers + (if $tcpCount > 1 then [{
             tag:"wild-tcp", selector:$tcpSelectors, fallbackTag:$tcpFallback,
             strategy:{type:$strategy}
           }] else [] end) + (if $udpCount > 1 then [{
@@ -1522,6 +1536,9 @@ create_multi_local_config() {
         rm -rf -- "$build"; rm -f -- "$tmp"
         die "Xray rejected the multi-location configuration"
     }
+    if [[ "$FORWARD_MODE" == "tun-legacy" ]] && ! (install_tun2socks); then
+        rm -rf -- "$build"; rm -f -- "$tmp"; die "Could not prepare the TUN forwarder"
+    fi
     install_private_config "$tmp" "$CONF_DIR/config.json" "$CONF_DIR/config.yaml"
 
     # Keep the currently active client list until every new config has passed
@@ -1557,10 +1574,6 @@ create_multi_local_config() {
         rm -rf -- "$build"; die "Could not install Hysteria client list"
     }
     rm -rf -- "$build"
-    if [[ "$FORWARD_MODE" == "tun-legacy" ]]; then
-        install_tun2socks
-        write_forward_scripts
-    fi
 }
 
 create_local_config() {
@@ -1572,6 +1585,7 @@ create_local_config() {
         return
     fi
 
+    FORWARD_PORTS=$(normalize_forward_ports "$FORWARD_PORTS") || die "Invalid Forward Ports"
     if [[ "$ENGINE" == "xray" ]]; then
         configure_xray_bbr
     else
@@ -1630,18 +1644,18 @@ EOF
         rm -f -- "$tmp"
         die "Xray rejected the generated local configuration"
     }
-    install_private_config "$tmp" "$CONF_DIR/config.json" "$CONF_DIR/config.yaml"
-
     install_tun2socks
-    write_forward_scripts
+    install_private_config "$tmp" "$CONF_DIR/config.json" "$CONF_DIR/config.yaml"
 }
 
 # Generate the compatibility-mode TUN device and iptables scripts. New direct
 # installations use dokodemo-door inbounds and never call this function.
 write_forward_scripts() {
-    local ports_line="" udp_enabled=true
-    IFS=',' read -ra PORT_ARRAY <<< "$FORWARD_PORTS"
-    for port in "${PORT_ARRAY[@]}"; do
+    local ports_line="" udp_enabled=true output_dir="${1:-$CONF_DIR}"
+    local port
+    local -a ports=()
+    IFS=',' read -ra ports <<< "$FORWARD_PORTS"
+    for port in "${ports[@]}"; do
         port=$(echo "$port" | tr -d ' ')
         [ -z "$port" ] && continue
         [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "Invalid forward port: $port"
@@ -1656,7 +1670,7 @@ write_forward_scripts() {
         udp_enabled=false
     fi
 
-    cat <<EOF > "$CONF_DIR/forward-up.sh"
+    cat <<EOF > "$output_dir/forward-up.sh" || return 1
 #!/bin/bash
 # Auto-generated by Wild Tunnel installer. Brings up the forwarding TUN + rules.
 set -euo pipefail
@@ -1669,7 +1683,7 @@ PORTS=($ports_line)
 ENABLE_UDP=$udp_enabled
 SYSCTL_STATE="$CONF_DIR/forward-sysctl.state"
 EOF
-    cat <<'EOF' >> "$CONF_DIR/forward-up.sh"
+    cat <<'EOF' >> "$output_dir/forward-up.sh" || return 1
 if [ ! -f "$SYSCTL_STATE" ]; then
     {
         sysctl -n net.ipv4.ip_forward
@@ -1701,9 +1715,9 @@ done
 ensure nat POSTROUTING -o "$TUN" -j MASQUERADE -m comment --comment wild-tunnel
 ensure filter FORWARD -i "$TUN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment wild-tunnel
 EOF
-    chmod 700 "$CONF_DIR/forward-up.sh"
+    chmod 700 "$output_dir/forward-up.sh" || return 1
 
-    cat <<EOF > "$CONF_DIR/forward-down.sh"
+    cat <<EOF > "$output_dir/forward-down.sh" || return 1
 #!/bin/bash
 # Auto-generated by Wild Tunnel installer. Tears down the forwarding TUN + rules.
 TUN="$TUN_NAME"
@@ -1712,7 +1726,7 @@ PORTS=($ports_line)
 ENABLE_UDP=$udp_enabled
 SYSCTL_STATE="$CONF_DIR/forward-sysctl.state"
 EOF
-    cat <<'EOF' >> "$CONF_DIR/forward-down.sh"
+    cat <<'EOF' >> "$output_dir/forward-down.sh" || return 1
 for p in "${PORTS[@]}"; do
     iptables -t nat -D PREROUTING -p tcp --dport "$p" -j DNAT --to-destination "$SENTINEL:$p" -m comment --comment wild-tunnel 2>/dev/null
     iptables -D FORWARD -o "$TUN" -d "$SENTINEL" -p tcp --dport "$p" -j ACCEPT -m comment --comment wild-tunnel 2>/dev/null
@@ -1739,16 +1753,20 @@ if [ -f "$SYSCTL_STATE" ]; then
     rm -f -- "$SYSCTL_STATE"
 fi
 EOF
-    chmod 700 "$CONF_DIR/forward-down.sh"
+    chmod 700 "$output_dir/forward-down.sh"
 }
 
 stop_forward_runtime() {
     systemctl stop "$FWD_SERVICE" 2>/dev/null || true
+    if systemctl is-active --quiet "$FWD_SERVICE"; then
+        echo "Could not stop $FWD_SERVICE" >&2
+        return 1
+    fi
     [ -f "$CONF_DIR/forward-down.sh" ] && bash "$CONF_DIR/forward-down.sh" 2>/dev/null || true
 }
 
 remove_forward_service() {
-    stop_forward_runtime
+    stop_forward_runtime || die "Could not safely remove the previous forwarder"
     systemctl disable "$FWD_SERVICE" 2>/dev/null || true
     rm -f -- /etc/systemd/system/${FWD_SERVICE}.service
     rm -f -- "$CONF_DIR/forward-up.sh" "$CONF_DIR/forward-down.sh" "$CONF_DIR/forward-sysctl.state"
@@ -1798,9 +1816,23 @@ EOF
 }
 
 prepare_local_forwarding() {
+    local staged
     case "$FORWARD_MODE" in
         direct) remove_forward_service ;;
-        tun-legacy) stop_forward_runtime ;;
+        tun-legacy)
+            staged=$(mktemp -d "$CONF_DIR/.forward.XXXXXX") || die "Could not create forwarding build directory"
+            if ! (write_forward_scripts "$staged"); then
+                rm -rf -- "$staged"
+                die "Could not prepare forwarding scripts"
+            fi
+            # The running unit must use its old teardown before swapping scripts.
+            if ! stop_forward_runtime ||
+                ! mv -f -- "$staged/forward-up.sh" "$staged/forward-down.sh" "$CONF_DIR/"; then
+                rm -rf -- "$staged"
+                die "Could not activate the forwarding scripts"
+            fi
+            rmdir "$staged"
+            ;;
         *) die "Invalid forwarding mode: $FORWARD_MODE" ;;
     esac
 }
@@ -2274,39 +2306,50 @@ choose_balancer_strategy() {
 }
 
 edit_port_routes() {
-    local routes_tmp routes_json port selection item node_index node_id selected_json count i current
+    local routes_tmp routes_json port selection item node_index node_id selected_json count current current_names ports
     local -a route_ports=() selected_nodes=()
     ensure_locations_from_legacy
-    IFS=',' read -ra route_ports <<< "$FORWARD_PORTS"
+    ports=$(normalize_forward_ports "$FORWARD_PORTS") || {
+        echo "Set a valid Forward Ports list first." >&2
+        return 1
+    }
+    IFS=',' read -ra route_ports <<< "$ports"
+    count=$(location_count)
     routes_json='{}'
+    list_locations
     for port in "${route_ports[@]}"; do
-        port=$(printf '%s' "$port" | tr -d '[:space:]')
-        [ -n "$port" ] || continue
-        echo
-        echo "Locations for forwarded port $port:"
-        list_locations
-        current=$(jq -r --arg port "$port" '(.portRoutes[$port] // []) | join(",")' "$LOCATIONS_FILE")
-        read -r -p "Location numbers, comma separated (a=all)${current:+ [current: $current]}: " selection
-        selection=${selection:-a}
-        selected_json='[]'
-        if [[ "$selection" == "a" || "$selection" == "A" ]]; then
-            selected_json=$(jq -c '[.nodes[].id]' "$LOCATIONS_FILE")
-        else
+        current=$(jq -c --arg port "$port" '
+            (.portRoutes // {}) | with_entries(.key |= (tonumber | tostring)) | .[$port] // []
+        ' "$LOCATIONS_FILE") || return 1
+        current_names=$(jq -r --argjson ids "$current" '
+            if $ids == [] then "all"
+            else [.nodes[] | . as $node | select($ids | index($node.id)) | .name] | join(", ") end
+        ' "$LOCATIONS_FILE") || return 1
+        read -r -p "Port $port [$current_names], location numbers (Enter=keep, a=all, 0=cancel): " selection || return 1
+        case "$selection" in
+            0) return 1 ;;
+            '') selected_json="$current" ;;
+            a|A) continue ;;
+            *)
+            selected_json='[]'
             IFS=',' read -ra selected_nodes <<< "$selection"
             for item in "${selected_nodes[@]}"; do
                 item=$(printf '%s' "$item" | tr -d '[:space:]')
-                [[ "$item" =~ ^[0-9]+$ ]] || { echo -e "${RED}Enter location numbers or a.${NC}"; return 1; }
-                node_index=$((item - 1))
-                node_id=$(jq -r --argjson i "$node_index" '.nodes[$i].id // empty' "$LOCATIONS_FILE")
-                [ -n "$node_id" ] || { echo -e "${RED}Invalid location number: $item${NC}"; return 1; }
-                selected_json=$(jq -cn --argjson nodes "$selected_json" --arg id "$node_id" '$nodes + [$id] | unique')
+                if [[ ! "$item" =~ ^[0-9]{1,3}$ ]] || (( 10#$item < 1 || 10#$item > count )); then
+                    echo -e "${RED}Invalid location number: $item${NC}"
+                    return 1
+                fi
+                node_index=$((10#$item - 1))
+                node_id=$(jq -er --argjson i "$node_index" '.nodes[$i].id' "$LOCATIONS_FILE") || return 1
+                selected_json=$(jq -cn --argjson nodes "$selected_json" --arg id "$node_id" '$nodes + [$id] | unique') || return 1
             done
-            [ "$(jq 'length' <<< "$selected_json")" -gt 0 ] || { echo -e "${RED}Select at least one location.${NC}"; return 1; }
-        fi
+            [[ "$selected_json" != '[]' ]] || return 1
+            ;;
+        esac
+        [[ "$selected_json" != '[]' ]] || continue
         routes_json=$(jq -cn --argjson routes "$routes_json" --arg port "$port" --argjson nodes "$selected_json" \
-            '$routes + {($port):$nodes}')
+            '$routes + {($port):$nodes}') || return 1
     done
-    [ "${#route_ports[@]}" -gt 0 ] || { echo -e "${RED}Set Forward Ports first.${NC}"; return 1; }
     routes_tmp=$(mktemp "$CONF_DIR/.locations.XXXXXX.json") || die "Could not update port routes"
     jq --argjson routes "$routes_json" '.portRoutes = $routes' "$LOCATIONS_FILE" > "$routes_tmp" || {
         rm -f -- "$routes_tmp"; die "Could not save port routes"
@@ -2333,17 +2376,28 @@ choose_forward_mode() {
 }
 
 remove_location_interactive() {
-    local choice count tmp index
+    local choice count tmp index location_id exclusive_ports
     count=$(location_count)
     (( count > 1 )) || { echo -e "${RED}At least one location must remain.${NC}"; return 1; }
     read -p "Location number to remove (0=cancel): " choice
     [ "$choice" = "0" ] && return 1
-    [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= count )) || {
+    [[ "$choice" =~ ^[0-9]{1,3}$ ]] && (( 10#$choice >= 1 && 10#$choice <= count )) || {
         echo -e "${RED}Invalid location number.${NC}"; return 1
     }
-    index=$((choice - 1))
+    index=$((10#$choice - 1))
+    location_id=$(jq -er --argjson i "$index" '.nodes[$i].id' "$LOCATIONS_FILE") || return 1
+    exclusive_ports=$(jq -r --arg id "$location_id" '
+        (.portRoutes // {}) | to_entries | map(select((.value | unique) == [$id]) | .key) | join(", ")
+    ' "$LOCATIONS_FILE") || return 1
+    if [[ -n "$exclusive_ports" ]]; then
+        printf 'Reassign Forward Ports %s before removing this location.\n' "$exclusive_ports" >&2
+        return 1
+    fi
     tmp=$(mktemp "$CONF_DIR/.locations.XXXXXX.json") || die "Could not update locations"
-    jq --argjson i "$index" '.nodes |= (to_entries | map(select(.key != $i)) | map(.value))' \
+    jq --arg id "$location_id" '
+        .nodes |= map(select(.id != $id))
+        | if has("portRoutes") then .portRoutes |= map_values(map(select(. != $id))) else . end
+    ' \
         "$LOCATIONS_FILE" > "$tmp" || { rm -f -- "$tmp"; die "Could not remove location"; }
     install_locations_json "$tmp"
 }
@@ -2424,6 +2478,7 @@ do_remote_setup() {
     create_remote_config
     setup_service
     save_state
+    install_shortcut
     print_remote_summary
     echo
     echo -e "${YELLOW}Copy the details above to the Iran (local) server before continuing.${NC}"
@@ -2461,6 +2516,7 @@ do_local_setup() {
     setup_service
     finish_local_forwarding
     save_state
+    install_shortcut
     echo -e "${GREEN}Local (Iran) tunnel installed (forwarding mode: $FORWARD_MODE).${NC}"
     pause_enter
     return 0
@@ -2611,7 +2667,10 @@ apply_remote() {
     create_remote_config
     setup_service
     save_state
-    print_remote_summary
+    install_shortcut
+    if [[ "${1:-}" != "--quiet-summary" ]]; then
+        print_remote_summary
+    fi
 }
 
 apply_local() {
@@ -2624,8 +2683,42 @@ apply_local() {
     setup_service
     finish_local_forwarding
     save_state
+    install_shortcut
     echo -e "${GREEN}Local configuration updated.${NC}"
 }
+
+apply_existing_installation() (
+    [[ $(id -u) -eq 0 ]] || die "Run the update as root"
+    [[ -f "$CONF_DIR/wild.conf" ]] || die "No saved installation at $CONF_DIR/wild.conf"
+    flock -n 9 || die "Another Wild Tunnel update is running"
+    load_state || die "Could not load the saved installation"
+    [[ "$ROLE" == local || "$ROLE" == remote ]] || die "Invalid saved server role"
+
+    local backup
+    backup=$(mktemp -d "$CONF_DIR.update.XXXXXX") || die "Could not create configuration backup"
+    cp -a -- "$CONF_DIR/." "$backup/" || die "Could not back up the configuration"
+    printf 'Configuration backup: %s\n' "$backup"
+    if [[ "$ROLE" == local ]]; then
+        apply_local
+    else
+        apply_remote --quiet-summary
+    fi
+) 9>/run/lock/wild-tunnel-update.lock
+
+update_from_branch() (
+    [[ $(id -u) -eq 0 ]] || die "Run the update as root"
+    [[ -f "$CONF_DIR/wild.conf" ]] || die "No saved installation at $CONF_DIR/wild.conf"
+    local installer url='https://raw.githubusercontent.com/infowild/Wild-Tunnel-V1/wild-tunnel-v2/install.sh'
+    installer=$(mktemp) || die "Could not create temporary installer"
+    trap 'rm -f -- "$installer"' EXIT
+    echo "Downloading the installer from the wild-tunnel-v2 branch..."
+    timeout --kill-after=5s 120s wget --https-only --max-redirect=0 --timeout=20 --tries=2 \
+        --no-verbose -O "$installer" "$url" || die "Download failed. Check GitHub access or copy the installer manually."
+    bash -n "$installer" && grep -Fxq 'apply_existing_installation() (' "$installer" \
+        || die "The published installer does not support automatic apply"
+    bash "$installer" --apply-existing </dev/null || die "Update failed. Check the output above for the error and backup path."
+    echo "Update applied. Run wild to open the updated menu."
+)
 
 # Confirm before discarding unapplied edits. Returns 0 when it is OK to leave.
 confirm_discard() {
@@ -2851,8 +2944,9 @@ post_install_menu() {
         echo "9) Remove scheduled restart"
         echo "10) Uninstall"
         echo "11) Back to main menu"
+        echo "12) Update Wild Tunnel"
         echo "0) Exit"
-        read -p "Select an option [0-11]: " opt
+        read -p "Select an option [0-12]: " opt
         case "$opt" in
             1) svc_status ;;
             2) restart_services ;;
@@ -2865,6 +2959,7 @@ post_install_menu() {
             9) remove_cron && echo -e "${GREEN}Scheduled restart removed.${NC}" ;;
             10) do_uninstall; pause_enter; return ;;
             11) return ;;
+            12) update_from_branch && exit 0 ;;
             0) echo -e "${GREEN}Goodbye!${NC}"; exit 0 ;;
             *) echo -e "${RED}Invalid option.${NC}" ;;
         esac
@@ -2885,6 +2980,12 @@ refresh_shortcut_if_installed() {
 }
 
 main_menu() {
+    case "${1:-}" in
+        --apply-existing) apply_existing_installation; return $? ;;
+        --update) update_from_branch; return $? ;;
+        '') ;;
+        *) die "Usage: wild [--update] or bash install.sh [--apply-existing]" ;;
+    esac
     refresh_shortcut_if_installed
     local installed=0
     while true; do
@@ -2928,4 +3029,4 @@ main_menu() {
     done
 }
 
-main_menu
+main_menu "$@"

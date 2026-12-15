@@ -96,22 +96,22 @@ Package prerequisites and any other required cores still use their usual sources
 
 ### Upgrade an existing installation without uninstalling
 
-Download/run the v2 installer above on the **Remote server first**, then on the
-**Local (Iran) server**. Do not choose either Install option. Use:
+Copy the updated installer to each server and run it on the **Remote server**
+before the **Local (Iran) server**.
 
-```text
-3) Management menu
-7) Edit Configuration
-a) Apply changes
+```bash
+sudo bash ./install.sh --apply-existing
 ```
 
-`Apply` regenerates the service/config from `/etc/wild-tunnel/wild.conf` while
-preserving the saved credentials, REALITY keys, and reusable certificate. On an
-older Local installation, open **Manage Locations / Load Balancing** once to
-migrate the current connection into the first location; select `direct` under
-**Forwarding Mode** if you also want the v2 forwarding path, then Apply. If
-`/etc/wild-tunnel/wild.conf` does not exist, stop: the existing installation has
-no state that v2 can migrate safely.
+The command backs up `/etc/wild-tunnel`, prints the backup path, and rebuilds and
+restarts the services using the saved configuration. It requires
+`/etc/wild-tunnel/wild.conf`.
+
+After this first upgrade, choose **12) Update Wild Tunnel** in the management
+menu, or run `sudo wild --update`. Either action downloads the latest published
+installer from `wild-tunnel-v2` on GitHub and applies it to the current server.
+Use the manual command if that server cannot reach GitHub or the change is
+still in a local checkout.
 
 You will be asked to choose a role:
 
@@ -153,7 +153,7 @@ remote server through the tunnel.
 - A location is one remote endpoint plus its protocol, credentials, security, and tunnel-port list. Locations may freely mix Xray protocols and Hysteria2.
 - Each Xray tunnel port becomes an independent outbound path. Hysteria2 accepts comma lists/ranges as native port hopping and each Hysteria location gets its own managed client instance.
 - The default `leastLoad` strategy uses Xray health observations and keeps a fallback path when more than one eligible path exists. A single-path installation routes directly and does not send periodic health probes. `leastPing`, `roundRobin`, and `random` are also available under `wild` → **Edit configuration** → **Manage Locations / Load Balancing**.
-- Multi-location installs can route each forwarded port to selected locations from `wild` → **Edit configuration** → **Route Forward Ports to Locations**. Ports without an explicit route continue using the shared location balancer. This supports services that exist on only one remote server without sending their traffic to the other locations.
+- Multi-location installs can route each forwarded port to selected locations from `wild` → **Edit configuration** → **Route Forward Ports to Locations**. Press Enter to retain a route, or enter `a` to use the shared balancer. UDP uses only the selected locations that support UDP. Reassign a port before removing its sole destination.
 - TCP and UDP use separate eligible-path pools, so a TCP-only location is never selected for UDP.
 - New installations use `direct` forwarding: Xray binds the service ports itself and bypasses the userspace TUN stack. `tun-legacy` can be selected from the edit menu if direct binding is incompatible with another local service.
 - Existing single-location local installations are migrated automatically to `/etc/wild-tunnel/locations.json` the first time the new edit/apply path is used.
@@ -409,22 +409,22 @@ sudo env WILD_TUNNEL_XRAY_ARCHIVE="$PWD/Xray-linux-64.zip" bash ./install.sh
 
 ### ارتقای نصب موجود بدون Uninstall
 
-نصب‌کنندهٔ v2 بالا را ابتدا روی **سرور خارج** و سپس روی **سرور ایران** دریافت و اجرا
-کنید. گزینه‌های Install را دوباره انتخاب نکنید؛ از مسیر زیر استفاده کنید:
+فایل به‌روز `install.sh` را منتقل کنید و این دستور را ابتدا روی **سرور خارج** و
+بعد روی **سرور ایران** اجرا کنید.
 
-```text
-3) Management menu
-7) Edit Configuration
-a) Apply changes
+```bash
+sudo bash ./install.sh --apply-existing
 ```
 
-گزینهٔ `Apply` سرویس و کانفیگ را از روی `/etc/wild-tunnel/wild.conf` بازسازی می‌کند و
-اطلاعات ورود، کلیدهای REALITY و گواهی قابل‌بازیابی فعلی را نگه می‌دارد. در نصب Local
-قدیمی، یک‌بار وارد **Manage Locations / Load Balancing** شوید تا اتصال فعلی به
-location اول مهاجرت کند؛ برای فعال‌کردن مسیر forwarding نسخهٔ v2 نیز
-**Forwarding Mode** را روی `direct` بگذارید و سپس Apply کنید. اگر فایل
-`/etc/wild-tunnel/wild.conf` وجود ندارد، ادامه ندهید؛ نصب فعلی state قابل‌مهاجرت امن
-ندارد.
+دستور از پوشهٔ `/etc/wild-tunnel` نسخهٔ پشتیبان می‌گیرد، مسیرش را چاپ می‌کند و
+سرویس‌ها را با تنظیمات ذخیره‌شده بازسازی و راه‌اندازی مجدد می‌کند. فایل
+`/etc/wild-tunnel/wild.conf` برای ارتقا لازم است.
+
+بعد از ارتقای اول، گزینهٔ **12) Update Wild Tunnel** را در منوی مدیریت بزنید یا
+`sudo wild --update` را اجرا کنید. هر دو، آخرین نصب‌کنندهٔ منتشرشده در شاخهٔ
+`wild-tunnel-v2` را از GitHub می‌گیرند و روی همان سرور اعمال می‌کنند. اگر سرور
+به GitHub دسترسی ندارد یا تغییر هنوز فقط در مخزن محلی است، از دستور ارتقای دستی
+استفاده کنید.
 
 از شما خواسته می‌شود یک نقش انتخاب کنید:
 
@@ -466,7 +466,7 @@ location اول مهاجرت کند؛ برای فعال‌کردن مسیر forw
 - هر location شامل endpoint خارج، پروتکل، اطلاعات ورود، امنیت و فهرست پورت‌های تونل خودش است؛ locationها می‌توانند ترکیبی از پروتکل‌های Xray و Hysteria2 باشند.
 - هر پورت Xray یک مسیر outbound مستقل می‌شود. Hysteria2 فهرست/بازهٔ پورت را به‌صورت port hopping بومی استفاده می‌کند و برای هر location آن یک کلاینت systemd جدا ساخته می‌شود.
 - استراتژی پیش‌فرض `leastLoad` وقتی بیش از یک مسیر واجدشرایط وجود دارد با health observation خود Xray مسیر سالم‌تر را انتخاب و fallback نگه می‌دارد. نصب تک‌مسیر مستقیم route می‌شود و health probe دوره‌ای نمی‌فرستد. گزینه‌های `leastPing`، `roundRobin` و `random` نیز از مسیر `wild` → **Edit configuration** → **Manage Locations / Load Balancing** در دسترس‌اند.
-- در نصب چندلوکیشنی می‌توان از مسیر `wild` → **Edit configuration** → **Route Forward Ports to Locations** برای هر پورت، locationهای مقصد را جداگانه انتخاب کرد. پورت‌هایی که مسیر جداگانه ندارند همچنان از balancer مشترک استفاده می‌کنند. این قابلیت برای سرویس‌هایی مناسب است که فقط روی یک سرور خارج فعال‌اند.
+- در نصب چندلوکیشنی می‌توان از مسیر `wild` → **Edit configuration** → **Route Forward Ports to Locations** برای هر پورت، locationهای مقصد را جداگانه انتخاب کرد. Enter مسیر فعلی را نگه می‌دارد و `a` پورت را به بالانسر مشترک برمی‌گرداند. UDP فقط از مقصدهای انتخاب‌شده‌ای عبور می‌کند که UDP را پشتیبانی می‌کنند. پیش از حذف تنها مقصد یک پورت، مسیر آن را تغییر دهید.
 - pool مسیرهای TCP و UDP جداست؛ در نتیجه location فقط-TCP هیچ‌وقت برای UDP انتخاب نمی‌شود.
 - نصب جدید به‌صورت پیش‌فرض از forwarding حالت `direct` استفاده می‌کند: خود Xray پورت‌های سرویس را bind می‌کند و پشتهٔ TUN کاربرانpace حذف می‌شود. اگر bind مستقیم با سرویس محلی دیگری ناسازگار بود، `tun-legacy` از منوی Edit قابل انتخاب است.
 - نصب‌های تک‌لوکیشن قدیمی در اولین Edit/Apply به‌صورت خودکار به `/etc/wild-tunnel/locations.json` مهاجرت می‌کنند.

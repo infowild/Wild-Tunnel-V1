@@ -12,7 +12,7 @@ fail() {
 }
 
 bash -n "$INSTALLER"
-[[ $(tail -n 1 "$INSTALLER") == "main_menu" ]] || fail "installer entry point must remain the final line"
+[[ $(tail -n 1 "$INSTALLER") == 'main_menu "$@"' ]] || fail "installer entry point must pass command-line options"
 [[ $(grep -c '^main_menu()' "$INSTALLER") -eq 1 ]] || fail "main_menu must be defined exactly once"
 [[ $(grep -c '^install_shortcut()' "$INSTALLER") -eq 1 ]] || fail "install_shortcut must be defined exactly once"
 ! grep -Eq '/tmp/(xray|tun2socks)\.(zip|tmp)' "$INSTALLER" || fail "fixed temporary download path found"
@@ -31,6 +31,44 @@ done
 # Load function definitions without executing the interactive entry point.
 # shellcheck disable=SC1090
 source <(sed '$d' "$INSTALLER")
+
+# The updater must pass saved-state mode only to an installer that supports it.
+(
+    CONF_DIR="$TEST_DIR/update-conf"
+    mkdir -p "$CONF_DIR"
+    touch "$CONF_DIR/wild.conf"
+    export UPDATE_APPLIED="$CONF_DIR/applied"
+    id() { printf '0\n'; }
+    timeout() { shift 2; "$@"; }
+    wget() {
+        [[ "${!#}" == https://raw.githubusercontent.com/infowild/Wild-Tunnel-V1/wild-tunnel-v2/install.sh ]] ||
+            fail "unexpected update source"
+        while [[ "$1" != -O ]]; do shift; done
+        cp "$TEST_DIR/published-install.sh" "$2"
+        printf '%s\n' "$2" > "$TEST_DIR/downloaded-path"
+    }
+
+    cat > "$TEST_DIR/published-install.sh" <<'MOCK'
+#!/bin/bash
+touch "$UPDATE_APPLIED"
+MOCK
+    if (update_from_branch) >"$TEST_DIR/update.log" 2>&1; then
+        fail "updater accepted an older installer with no saved-state command"
+    fi
+    [[ ! -e "$UPDATE_APPLIED" && ! -e $(<"$TEST_DIR/downloaded-path") ]] ||
+        fail "unsupported update was run or its download was left behind"
+
+    cat > "$TEST_DIR/published-install.sh" <<'MOCK'
+#!/bin/bash
+apply_existing_installation() (
+    printf '%s\n' "$1" > "$UPDATE_APPLIED"
+)
+apply_existing_installation "$@"
+MOCK
+    update_from_branch >"$TEST_DIR/update.log" 2>&1
+    [[ $(<"$UPDATE_APPLIED") == --apply-existing && ! -e $(<"$TEST_DIR/downloaded-path") ]] ||
+        fail "updater did not apply saved-state mode or clean up the download"
+)
 
 # Exercise Xray installation with a verified local ZIP and a stuck download.
 (
@@ -314,9 +352,8 @@ jq -n --argjson one "$NODE_ONE" --argjson two "$NODE_TWO" \
     '{version:1, strategy:"leastLoad", nodes:[$one,$two]}' > "$LOCATIONS_FILE"
 FORWARD_PORTS='23456,23457'
 FORWARD_MODE='direct'
-TUN_INSTALL_CALLS=0
 TUN_SCRIPT_CALLS=0
-install_tun2socks() { (( ++TUN_INSTALL_CALLS )); }
+install_tun2socks() { touch "$TEST_DIR/tun-installed"; }
 write_forward_scripts() { (( ++TUN_SCRIPT_CALLS )); }
 create_multi_local_config
 [[ $(jq '.outbounds | length' "$CONF_DIR/config.json") -eq 3 ]] ||
@@ -327,7 +364,7 @@ jq -e 'all(.inbounds[];
     .protocol == "dokodemo-door" and .settings.address == "198.18.0.2" and
     .settings.network == "tcp,udp")' "$CONF_DIR/config.json" >/dev/null ||
     fail "direct forwarding inbounds are invalid"
-[[ $TUN_INSTALL_CALLS -eq 0 && $TUN_SCRIPT_CALLS -eq 0 ]] ||
+[[ ! -e "$TEST_DIR/tun-installed" && $TUN_SCRIPT_CALLS -eq 0 ]] ||
     fail "direct mode unexpectedly prepared tun2socks"
 assert_xray_runs "$CONF_DIR/config.json" 'direct'
 [[ $(jq '.routing.balancers | length' "$CONF_DIR/config.json") -eq 2 ]] ||
@@ -348,9 +385,78 @@ jq -e '.inbounds == [{
     settings:{auth:"noauth",udp:true}, sniffing:{enabled:false}
 }]' "$CONF_DIR/config.json" >/dev/null ||
     fail "tun-legacy SOCKS inbound is invalid"
-[[ $TUN_INSTALL_CALLS -eq 1 && $TUN_SCRIPT_CALLS -eq 1 ]] ||
+[[ -e "$TEST_DIR/tun-installed" && $TUN_SCRIPT_CALLS -eq 0 ]] ||
     fail "tun-legacy mode did not prepare tun2socks"
 assert_xray_runs "$CONF_DIR/config.json" 'tun-legacy'
+
+(
+    original_locations="$LOCATIONS_FILE"
+    CONF_DIR="$TEST_DIR/routed-local"
+    LOCATIONS_FILE="$CONF_DIR/locations.json"
+    LOCATIONS_DIR="$CONF_DIR/locations"
+    HYSTERIA_CLIENT_LIST="$CONF_DIR/hysteria-clients.list"
+    HYSTERIA_CLIENT_PREVIOUS="$CONF_DIR/hysteria-clients.previous"
+    mkdir -p "$CONF_DIR"
+    FORWARD_PORTS='023456, 23457'
+    jq '.portRoutes = {"023456": ["loc1"], "23457": ["loc1", "loc2"]}' \
+        "$original_locations" > "$TEST_DIR/routed.json"
+    install_locations_json "$TEST_DIR/routed.json"
+    for FORWARD_MODE in direct tun-legacy; do
+        create_multi_local_config
+        jq -e '
+            .routing.rules[:4] as $rules
+            | ($rules[0] | .port == "23456" and .ip == ["198.18.0.2"] and .balancerTag == "wild-port-23456-tcp")
+              and ($rules[1] | .network == "udp" and .balancerTag == "wild-port-23456-udp")
+              and ($rules[2] | .port == "23457" and .network == "tcp" and .balancerTag == "wild-port-23457-tcp")
+              and ($rules[3] | .network == "udp" and .balancerTag == "wild-port-23457-udp")
+        ' "$CONF_DIR/config.json" >/dev/null || fail "explicit rules did not match both protocols in $FORWARD_MODE"
+        assert_xray_runs "$CONF_DIR/config.json" "explicit-$FORWARD_MODE"
+    done
+
+    jq '.nodes[0].protocol = "shadowsocks" | .nodes[0].security = "tls"
+        | .nodes[0].ssMethod = "aes-256-gcm" | .nodes[0].password = "fixture"' \
+        "$LOCATIONS_FILE" > "$TEST_DIR/routed.json"
+    install_locations_json "$TEST_DIR/routed.json"
+    for FORWARD_MODE in direct tun-legacy; do
+        create_multi_local_config
+        jq -e '
+          (.routing.rules[1] | .network == "udp" and .outboundTag == "wild-port-reject")
+          and (.routing.rules[3] | .network == "udp" and .outboundTag == "wild-node-1-hysteria-out")
+          and any(.outbounds[]; .tag == "wild-port-reject" and .protocol == "blackhole")
+        ' "$CONF_DIR/config.json" >/dev/null || fail "a TCP-only location did not reject scoped UDP in $FORWARD_MODE"
+        assert_xray_runs "$CONF_DIR/config.json" "scoped-udp-$FORWARD_MODE"
+    done
+
+    cp "$LOCATIONS_FILE" "$TEST_DIR/routes-before-edit.json"
+    if edit_port_routes <<< '0' >/dev/null; then fail "route editor did not cancel"; fi
+    cmp -s "$LOCATIONS_FILE" "$TEST_DIR/routes-before-edit.json" || fail "cancelling changed saved routes"
+    edit_port_routes < <(printf '\n\n') >/dev/null
+    jq -e '.portRoutes == {"23456":["loc1"],"23457":["loc1","loc2"]}' "$LOCATIONS_FILE" >/dev/null ||
+        fail "Enter did not preserve saved routes"
+    if remove_location_interactive <<< '1' >/dev/null 2>&1; then fail "removed the only destination for a port"; fi
+    remove_location_interactive <<< '2'
+    jq -e '.portRoutes == {"23456":["loc1"],"23457":["loc1"]}' "$LOCATIONS_FILE" >/dev/null ||
+        fail "location removal left a stale route reference"
+)
+
+(
+    FORWARD_MODE=tun-legacy
+    FORWARD_PORTS=23458
+    printf '#!/bin/bash\nprintf "23456\\n" > %q\n' "$TEST_DIR/removed-old-port" > "$CONF_DIR/forward-down.sh"
+    stop_forward_runtime() { bash "$CONF_DIR/forward-down.sh"; }
+    write_forward_scripts() {
+        touch "$1/forward-up.sh"
+        printf '%s\n' "$FORWARD_PORTS" > "$1/forward-down.sh"
+    }
+    setup_forward_service() { :; }
+    create_multi_local_config
+    prepare_local_forwarding
+    finish_local_forwarding
+    [[ $(<"$TEST_DIR/removed-old-port") == 23456 ]] ||
+        fail "legacy Apply replaced the previous teardown before stopping the old forwarder"
+    [[ $(<"$CONF_DIR/forward-down.sh") == 23458 ]] ||
+        fail "legacy Apply did not write the new teardown"
+)
 FORWARD_MODE='direct'
 if [[ -n ${HYSTERIA_TEST_BINARY:-} ]]; then
     HYSTERIA_LOG="$TEST_DIR/hysteria-client.log"
